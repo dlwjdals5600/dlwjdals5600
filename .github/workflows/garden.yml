@@ -1,0 +1,40 @@
+name: GitHub Garden
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  renderer:
+    if: github.ref == 'refs/heads/main' && github.repository == 'dlwjdals5600/dlwjdals5600'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 6
+    steps:
+      - name: Check the original Korean typeface on the hosted machine
+        shell: pwsh
+        run: |
+          foreach ($file in 'malgun.ttf', 'malgunbd.ttf') {
+            $path = Join-Path $env:WINDIR "Fonts\$file"
+            if (Test-Path -LiteralPath $path) {
+              Write-Host "$file $((Get-FileHash -LiteralPath $path).Hash)"
+            } else {
+              Write-Host "$file missing"
+            }
+          }
+          python --version
+          node --version
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14.11'
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24.22.3'
+          package-manager-cache: false
+      - name: Verify rendering prerequisites
+        shell: pwsh
+        run: |
+          npm install --ignore-scripts --no-audit --no-fund --save-exact @napi-rs/canvas@0.1.100
+          node -e "if (!require('@napi-rs/canvas').GlobalFonts.has('Malgun Gothic')) throw Error('Malgun Gothic is unavailable')"
