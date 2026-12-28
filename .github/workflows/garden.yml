@@ -1,31 +1,35 @@
 name: GitHub Garden
 on:
+  schedule:
+    # 00:17, 06:17, 12:17 and 18:17 KST
+    - cron: '17 3,9,15,21 * * *'
   workflow_dispatch:
-permissions:
-  contents: read
+    inputs:
+      verify:
+        type: boolean
+        default: false
+        description: 'Check all T-03 frames and render even when already published'
+concurrency:
+  group: garden-output
+  cancel-in-progress: false
+permissions: {}
+env:
+  GARDEN_BASE: '8e6f4b246d5ded3e1465067e854b2550d2257948'
+  GARDEN_SLOT: '2026122812'
+  GARDEN_CHOICE: '0'
+  CHECK_RENDER: ${{ inputs.verify && 'true' || 'false' }}
+  PYTHONUTF8: '1'
 jobs:
-  renderer:
-    if: github.ref == 'refs/heads/main' && github.repository == 'dlwjdals5600/dlwjdals5600'
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-2025, windows-2022]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 6
+  render:
+    if: github.repository == 'dlwjdals5600/dlwjdals5600' && github.ref == 'refs/heads/main'
+    runs-on: windows-2025
+    timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
-      - name: Check the original Korean typeface on the hosted machine
-        shell: pwsh
-        run: |
-          foreach ($file in 'malgun.ttf', 'malgunbd.ttf') {
-            $path = Join-Path $env:WINDIR "Fonts\$file"
-            if (Test-Path -LiteralPath $path) {
-              Write-Host "$file $((Get-FileHash -LiteralPath $path).Hash)"
-            } else {
-              Write-Host "$file missing"
-            }
-          }
-          python --version
-          node --version
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.14.11'
@@ -33,8 +37,46 @@ jobs:
         with:
           node-version: '24.22.3'
           package-manager-cache: false
-      - name: Verify rendering prerequisites
+      - name: Check original Windows fonts
         shell: pwsh
         run: |
-          npm install --ignore-scripts --no-audit --no-fund --save-exact @napi-rs/canvas@0.1.100
-          node -e "if (!require('@napi-rs/canvas').GlobalFonts.has('Malgun Gothic')) throw Error('Malgun Gothic is unavailable')"
+          if ((Get-FileHash "$env:WINDIR\Fonts\malgun.ttf").Hash -ne '7A183CF1C6C56B9609FCC16EDA8B5229FBC11758A21E669EC00343239B02192F' -or
+              (Get-FileHash "$env:WINDIR\Fonts\malgunbd.ttf").Hash -ne 'E8CBC0B2AFCC14FB45DFB6086D5102C0B23A96E7B6E708F3122ACDE1B86C9082') {
+            throw 'Review changes to Malgun Gothic before publishing'
+          }
+      - name: Prepare pinned Canvas dependencies
+        working-directory: garden/renderer
+        run: npm ci --ignore-scripts --no-fund --no-audit
+      - name: Verify public contributions and render the latest KST slot
+        env:
+          GARDEN_TOKEN: ${{ github.token }}
+        run: python -B garden/actions_garden.py render candidate
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: garden-${{ github.run_id }}
+          path: candidate/
+          retention-days: 1
+          if-no-files-found: error
+          overwrite: true
+  publish:
+    needs: render
+    if: github.repository == 'dlwjdals5600/dlwjdals5600' && github.ref == 'refs/heads/main'
+    runs-on: windows-2025
+    timeout-minutes: 12
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14.11'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: garden-${{ github.run_id }}
+          path: candidate
+      - name: Publish once and check anonymous access
+        env:
+          GARDEN_TOKEN: ${{ github.token }}
+        run: python -B garden/actions_garden.py publish candidate
