@@ -24,6 +24,13 @@ REFERENCE = (
     "b1048f3900b7ef7c999c68a91c561b16996ca0f251d3f2a16156600eebb1646d",
 )
 REF = "git/refs/heads/" + BRANCH
+# GitHub supplies the matching UTC cron expression, even when a runner starts late.
+SCHEDULES = {
+    "17 15,17,19 * * *": 0,
+    "17 21,23,1 * * *": 6,
+    "17 3,5,7 * * *": 12,
+    "17 9,11,13 * * *": 18,
+}
 
 
 def read_state(message):
@@ -140,8 +147,30 @@ class Hosted(Publisher):
         entries = [{"path": n, "mode": "100644", "type": "blob", "sha": ids[n]} for n in NAMES]
         return self.api("git/trees", {"tree": entries})["sha"]
 
-    def generate(self, out, verify):
+    def check_slot(self, when, event, cron):
+        """Return the only eligible slot, or skip before installing render dependencies."""
+        local = when.astimezone(KST)
+        slot = slot_start(local)
+        key = slot.strftime("%Y%m%d%H")
+        if event == "workflow_dispatch":
+            return key  # Manual verification may intentionally render a duplicate.
+        require(event == "schedule" and cron in SCHEDULES, "unknown schedule")
+        if slot.hour != SCHEDULES[cron] or local < slot.replace(minute=17):
+            print("GARDEN skipped: outside scheduled slot", key)
+            return ""
+        head, _, ids, last, pair = self.snapshot()
+        action, _ = pick(slot, last, pair)
+        if action == "duplicate":
+            # Also covers a successful ref update followed by a failed visibility check.
+            self.check_public(head, self.download(head, ids))
+            print("GARDEN duplicate", key, head, "anonymous GIF and PNG HTTP 200")
+            return ""
+        return key
+
+    def generate(self, out, verify, *, expected_slot=None):
         now = current_slot()
+        if expected_slot is not None:
+            require(now.strftime("%Y%m%d%H") == expected_slot, "expired slot before render")
         head, _, ids, last, pair = self.snapshot()
         action, number = pick(now, last, pair)
         manifest = {"base": head, "slot": now.strftime("%Y%m%d%H"), "choice": number}
@@ -215,16 +244,20 @@ class Hosted(Publisher):
             ids = media_ids(media)
             require(ids == manifest["ids"], "artifact changed")
             head = self.send_new(now, head, remote, number, media, ids)
+        self.check_public(head, media)
+        print("GARDEN", action, manifest["slot"], head, "anonymous GIF and PNG HTTP 200")
+
+    def check_public(self, head, media):
         require(self.head() == head, "unexpected branch change")
         public_check(self.repo, media)
         require(self.head() == head, "published version changed")
-        print("GARDEN", action, manifest["slot"], head, "anonymous GIF and PNG HTTP 200")
 
 
 def main():
     mode, folder = sys.argv[1:]
     owner = os.environ["GITHUB_REPOSITORY_OWNER"]
-    require(os.environ["GITHUB_REF"] == "refs/heads/main" and mode in ("render", "publish"), "ref")
+    require(os.environ["GITHUB_REF"] == "refs/heads/main", "ref")
+    require(mode in ("check", "render", "publish"), "mode")
     publisher = Hosted(
         SimpleNamespace(
             login=owner,
@@ -234,8 +267,14 @@ def main():
         )
     )
     verify = os.getenv("CHECK_RENDER") == "true"
-    if mode == "render":
-        publisher.generate(Path(folder), verify)
+    if mode == "check":
+        slot = publisher.check_slot(
+            datetime.now(KST), os.environ["GITHUB_EVENT_NAME"], os.getenv("GARDEN_CRON")
+        )
+        with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf8") as output:
+            print("slot=" + slot, file=output)
+    elif mode == "render":
+        publisher.generate(Path(folder), verify, expected_slot=os.environ["GARDEN_EXPECTED_SLOT"])
     else:
         publisher.apply(Path(folder), verify)
 
