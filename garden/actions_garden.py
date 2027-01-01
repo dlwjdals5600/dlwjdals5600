@@ -12,25 +12,20 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from garden_film import film_input
-from garden_media import MAX_BYTES, validate_media
+from garden_media import validate_media
 from garden_story import EVENTS, demo
 from preview_garden import build_preview
 from public_github import _collect, _get, _report
 from publish_garden import BRANCH, NAMES, Publisher, blob_id, marker, public_check, require
-from refresh_garden import KST, _choice, slot_start
+from refresh_garden import KST, _choice
 
 REFERENCE = (
     "ccfaba26303591de6d0a4bda519f4d1eea496102ec84ed593d679219120d329a",
     "b1048f3900b7ef7c999c68a91c561b16996ca0f251d3f2a16156600eebb1646d",
 )
 REF = "git/refs/heads/" + BRANCH
-# GitHub supplies the matching UTC cron expression, even when a runner starts late.
-SCHEDULES = {
-    "17 15,17,19 * * *": 0,
-    "17 21,23,1 * * *": 6,
-    "17 3,5,7 * * *": 12,
-    "17 9,11,13 * * *": 18,
-}
+# UTC cron labels identify the wake-up, never the date to publish.
+SCHEDULES = {"0 21 * * *"} | {f"37 {(h - 9) % 24} * * *" for h in range(6, 24)}
 
 
 def read_state(message):
@@ -43,9 +38,10 @@ def read_state(message):
 
 
 def pick(slot, last, pair):
-    key = slot.strftime("%Y%m%d%H")
-    require(key >= last, "older slot")
-    if key == last:
+    # Keep the existing Garden-KST format. All four legacy hours count for today.
+    today = slot.strftime("%Y%m%d")
+    require(today >= last[:8], "older date")
+    if today == last[:8]:
         return "duplicate", EVENTS.index(tuple(pair))
     return "publish", _choice(slot, {"events": pair})
 
@@ -82,8 +78,18 @@ def check_reference():
     print("GARDEN T-03 v1: both reference files match exactly, 350 frames, 28 seconds")
 
 
+def daily_slot(when):
+    require(when.utcoffset() is not None, "timezone required")
+    local = when.astimezone(KST)
+    if local.hour < 6:
+        return None
+    return local.replace(hour=6, minute=0, second=0, microsecond=0)
+
+
 def current_slot():
-    return slot_start(datetime.now(KST))
+    slot = daily_slot(datetime.now(KST))
+    require(slot is not None, "outside publication window")
+    return slot
 
 
 def media_ids(media):
@@ -129,73 +135,55 @@ class Hosted(Publisher):
             slot, pair = read_state(commit["message"])
         return head, tree, ids, slot, pair
 
-    def download(self, head, ids):
-        media = {}
-        for name in NAMES:
-            conn = HTTPSConnection("raw.githubusercontent.com", timeout=30)
-            try:
-                conn.request("GET", f"/{self.repo}/{head}/{name}")
-                resp = conn.getresponse()
-                require(resp.status == 200, "anonymous download")
-                media[name] = resp.read(MAX_BYTES + 1)
-            finally:
-                conn.close()
-        require(media_ids(media) == ids, "published media mismatch")
-        return media
-
     def create_tree(self, ids):
         entries = [{"path": n, "mode": "100644", "type": "blob", "sha": ids[n]} for n in NAMES]
         return self.api("git/trees", {"tree": entries})["sha"]
 
     def check_slot(self, when, event, cron):
-        """Return the only eligible slot, or skip before installing render dependencies."""
-        local = when.astimezone(KST)
-        slot = slot_start(local)
-        key = slot.strftime("%Y%m%d%H")
-        if event == "workflow_dispatch":
-            return key  # Manual verification may intentionally render a duplicate.
-        require(event == "schedule" and cron in SCHEDULES, "unknown schedule")
-        if slot.hour != SCHEDULES[cron] or local < slot.replace(minute=17):
-            print("GARDEN skipped: outside scheduled slot", key)
+        """Allow a new render only during today's window and before its first success."""
+        require(
+            event == "workflow_dispatch" or (event == "schedule" and cron in SCHEDULES),
+            "unknown schedule",
+        )
+        slot = daily_slot(when)
+        if slot is None:
+            print("GARDEN skipped: before 06:00 KST")
             return ""
-        head, _, ids, last, pair = self.snapshot()
+        head, _, _, last, pair = self.snapshot()
         action, _ = pick(slot, last, pair)
         if action == "duplicate":
-            # Also covers a successful ref update followed by a failed visibility check.
-            self.check_public(head, self.download(head, ids))
-            print("GARDEN duplicate", key, head, "anonymous GIF and PNG HTTP 200")
+            print("GARDEN already published", last, head)
             return ""
-        return key
+        return slot.strftime("%Y%m%d%H")
 
-    def generate(self, out, verify, *, expected_slot=None):
+    def generate(self, out, verify, *, expected_slot):
         now = current_slot()
-        if expected_slot is not None:
-            require(now.strftime("%Y%m%d%H") == expected_slot, "expired slot before render")
-        head, _, ids, last, pair = self.snapshot()
+        require(now.strftime("%Y%m%d%H") == expected_slot, "expired slot before render")
+        head, _, _, last, pair = self.snapshot()
         action, number = pick(now, last, pair)
-        manifest = {"base": head, "slot": now.strftime("%Y%m%d%H"), "choice": number}
-        out.mkdir(parents=True, exist_ok=False)
+        require(action == "publish", "already published before render")
         if verify:
             check_reference()
-        if action == "publish" or verify:
-            story, total = live(self.args.login, now)
-            gif, png, summary = build_preview(story, number)
-            require(all(summary[k]["value"] == v for k, v in total.items()), "ending totals")
-            rendered = dict(zip(NAMES, (gif, png), strict=True))
-            manifest["ids"] = media_ids(rendered)
-            if verify:
-                payload = json.dumps(film_input(story, EVENTS[number])).encode()
-                print("GARDEN input", sha256(payload).hexdigest())
-            print("GARDEN live: public totals verified twice, 350 frames, 28 seconds, PNG verified")
-            print("GARDEN media", manifest["ids"])
-            if action == "publish":
-                for name, data in rendered.items():
-                    (out / name).write_bytes(data)
-            else:
-                print("GARDEN current input matches earlier output:", manifest["ids"] == ids)
+        story, total = live(self.args.login, now)
+        gif, png, summary = build_preview(story, number)
+        require(all(summary[k]["value"] == v for k, v in total.items()), "ending totals")
+        rendered = dict(zip(NAMES, (gif, png), strict=True))
+        manifest = {
+            "base": head,
+            "slot": expected_slot,
+            "choice": number,
+            "ids": media_ids(rendered),
+        }
+        if verify:
+            payload = json.dumps(film_input(story, EVENTS[number])).encode()
+            print("GARDEN input", sha256(payload).hexdigest())
+        print("GARDEN live: public totals verified twice, 350 frames, 28 seconds, PNG verified")
         require(self.head() == head and current_slot() == now, "stale render")
+        out.mkdir(parents=True, exist_ok=False)
+        for name, data in rendered.items():
+            (out / name).write_bytes(data)
         (out / "manifest.json").write_text(json.dumps(manifest), encoding="utf8")
-        print("GARDEN", action, manifest["slot"], head)
+        print("GARDEN prepared", expected_slot, head)
 
     def send_new(self, now, old, remote, number, media, ids):
         for name in NAMES:
@@ -226,26 +214,20 @@ class Hosted(Publisher):
         require(self.snapshot() == (new, tree, ids, slot, pair), "confirm commit")
         return new
 
-    def apply(self, out, verify):
+    def apply(self, out):
         now = current_slot()
         manifest = json.loads((out / "manifest.json").read_bytes())
-        head, tree, remote, last, pair = self.snapshot()
-        action, number = pick(now, last, pair)
         require(manifest["slot"] == now.strftime("%Y%m%d%H"), "expired slot")
+        head, _, remote, last, pair = self.snapshot()
+        action, number = pick(now, last, pair)
+        require(action == "publish", "already published before write")
         require(manifest["base"] == head and manifest["choice"] == number, "changed base")
-        if action == "duplicate":
-            media = self.download(head, remote)
-            if verify:
-                # Prove write access without moving a ref or creating another version.
-                require(self.create_tree(remote) == tree, "write probe")
-                print("GARDEN write verified: reproduced existing output tree")
-        else:
-            media = {n: (out / n).read_bytes() for n in NAMES}
-            ids = media_ids(media)
-            require(ids == manifest["ids"], "artifact changed")
-            head = self.send_new(now, head, remote, number, media, ids)
+        media = {n: (out / n).read_bytes() for n in NAMES}
+        ids = media_ids(media)
+        require(ids == manifest["ids"], "artifact changed")
+        head = self.send_new(now, head, remote, number, media, ids)
         self.check_public(head, media)
-        print("GARDEN", action, manifest["slot"], head, "anonymous GIF and PNG HTTP 200")
+        print("GARDEN publish", manifest["slot"], head, "anonymous GIF and PNG HTTP 200")
 
     def check_public(self, head, media):
         require(self.head() == head, "unexpected branch change")
@@ -276,7 +258,7 @@ def main():
     elif mode == "render":
         publisher.generate(Path(folder), verify, expected_slot=os.environ["GARDEN_EXPECTED_SLOT"])
     else:
-        publisher.apply(Path(folder), verify)
+        publisher.apply(Path(folder))
 
 
 if __name__ == "__main__":
