@@ -1,17 +1,32 @@
 name: GitHub Garden
 on:
   schedule:
-    # One expression per KST slot. Keep the original start and retry at +2h and +4h.
-    - cron: '17 15,17,19 * * *' # 00:17, 02:17, 04:17 KST
-    - cron: '17 21,23,1 * * *'  # 06:17, 08:17, 10:17 KST
-    - cron: '17 3,5,7 * * *'    # 12:17, 14:17, 16:17 KST
-    - cron: '17 9,11,13 * * *'  # 18:17, 20:17, 22:17 KST
+    # Separate UTC expressions identify the intended time even when a run starts late.
+    - cron: '0 21 * * *' # 06:00 KST
+    - cron: '37 21 * * *' # 06:37 KST
+    - cron: '37 22 * * *' # 07:37 KST
+    - cron: '37 23 * * *' # 08:37 KST
+    - cron: '37 0 * * *' # 09:37 KST
+    - cron: '37 1 * * *' # 10:37 KST
+    - cron: '37 2 * * *' # 11:37 KST
+    - cron: '37 3 * * *' # 12:37 KST
+    - cron: '37 4 * * *' # 13:37 KST
+    - cron: '37 5 * * *' # 14:37 KST
+    - cron: '37 6 * * *' # 15:37 KST
+    - cron: '37 7 * * *' # 16:37 KST
+    - cron: '37 8 * * *' # 17:37 KST
+    - cron: '37 9 * * *' # 18:37 KST
+    - cron: '37 10 * * *' # 19:37 KST
+    - cron: '37 11 * * *' # 20:37 KST
+    - cron: '37 12 * * *' # 21:37 KST
+    - cron: '37 13 * * *' # 22:37 KST
+    - cron: '37 14 * * *' # 23:37 KST
   workflow_dispatch:
     inputs:
       verify:
         type: boolean
         default: false
-        description: 'Check all T-03 frames and render even when already published'
+        description: 'Check T-03 before publishing if today is eligible and still unpublished'
 concurrency:
   group: garden-output
   cancel-in-progress: false
@@ -41,7 +56,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.14.11'
-      - name: Check the scheduled slot and last publication
+      - name: Check the KST date and last publication
         id: gate
         env:
           GARDEN_CRON: ${{ github.event.schedule }}
@@ -64,7 +79,7 @@ jobs:
         if: steps.gate.outputs.slot != ''
         working-directory: garden/renderer
         run: npm ci --ignore-scripts --no-fund --no-audit
-      - name: Verify public contributions and render the checked KST slot
+      - name: Verify public contributions and render today's garden
         if: steps.gate.outputs.slot != ''
         env:
           GARDEN_EXPECTED_SLOT: ${{ steps.gate.outputs.slot }}
